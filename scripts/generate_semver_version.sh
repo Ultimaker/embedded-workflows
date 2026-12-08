@@ -24,9 +24,9 @@ set -euo pipefail
 # Default values
 MASTER_BRANCH_LIST="${MASTER_BRANCH_LIST:-main master stable}"
 JIRA_PROJECT_LIST="${JIRA_PROJECT_LIST:-EMB CES SEM PPM}"
-# Regex to capture full prerelease identifiers including numeric suffixes
+# Regex to match an entire SemVer tag (anchored so unknown prereleases like v1.2.3-preview.1 never match as v1.2.3)
 # Examples: v1.2.3, v1.2.3-alpha, v1.2.3-beta.1, v1.2.3-rc.2, v1.2.3-dev
-VERSION_REGEX='v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,9}(-(alpha|beta|rc|dev)(\.?[0-9]+)?)?'
+VERSION_REGEX='^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,9}(-(alpha|beta|rc|dev)(\.?[0-9]+)?)?$'
 
 # Function to get latest version from git tags and bump patch
 # Returns version in format: major.minor.patch
