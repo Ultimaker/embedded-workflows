@@ -81,7 +81,7 @@ jobs:
           done
 
       - name: 'Checkout embedded-workflows for Cloudsmith shadow publish'
-        if: ${{ inputs.SHADOW_PUBLISH_CLOUDSMITH && secrets.CLOUDSMITH_API_KEY != '' }}
+        if: ${{ inputs.SHADOW_PUBLISH_CLOUDSMITH }}
         uses: actions/checkout@v4
         with:
           repository: Ultimaker/embedded-workflows
@@ -89,13 +89,18 @@ jobs:
           path: embedded-workflows
 
       - name: 'Shadow Publish to Cloudsmith (transition period)'
-        if: ${{ inputs.SHADOW_PUBLISH_CLOUDSMITH && secrets.CLOUDSMITH_API_KEY != '' }}
+        if: ${{ inputs.SHADOW_PUBLISH_CLOUDSMITH }}
         continue-on-error: true
         shell: bash
         env:
           COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CLOUDSMITH_API_KEY: ${{ secrets.CLOUDSMITH_API_KEY }}
         run: |
           set -euo pipefail
+          if [[ -z "${CLOUDSMITH_API_KEY:-}" ]]; then
+            echo "CLOUDSMITH_API_KEY not set; skipping shadow publish to Cloudsmith."
+            exit 0
+          fi
           docker build embedded-workflows/Dockerfiles/ -f embedded-workflows/Dockerfiles/cloudsmith.Dockerfile -t cloudsmith-cli:latest
           SHORT_SHA="${COMMIT_SHA:0:7}"
           for package in *.deb; do
@@ -104,7 +109,7 @@ jobs:
               docker run -v "$(pwd):/build" cloudsmith-cli:latest \
                 cloudsmith push deb "ultimaker/${EMB_APT_TIER}/debian/${TARGET_DISTRO}" "/build/${package}" \
                 --tags "${SHORT_SHA}" \
-                -k "${{ secrets.CLOUDSMITH_API_KEY }}"
+                -k "${CLOUDSMITH_API_KEY}"
             fi
           done
 
