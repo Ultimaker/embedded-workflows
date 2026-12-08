@@ -23,9 +23,10 @@ set -euo pipefail
 
 # Default values
 MASTER_BRANCH_LIST="${MASTER_BRANCH_LIST:-main master stable}"
+JIRA_PROJECT_LIST="${JIRA_PROJECT_LIST:-EMB CES SEM PPM}"
 # Regex to capture full prerelease identifiers including numeric suffixes
-# Examples: v1.2.3, v1.2.3-alpha, v1.2.3-beta.1, v1.2.3-rc.2
-VERSION_REGEX='v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,9}(-(alpha|beta|rc)(\.?[0-9]+)?)?'
+# Examples: v1.2.3, v1.2.3-alpha, v1.2.3-beta.1, v1.2.3-rc.2, v1.2.3-dev
+VERSION_REGEX='v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,9}(-(alpha|beta|rc|dev)(\.?[0-9]+)?)?'
 
 # Function to get latest version from git tags and bump patch
 # Returns version in format: major.minor.patch
@@ -123,8 +124,8 @@ main() {
         if [[ -z "${RELEASE_VERSION}" ]]; then
             echo "Failed to parse the tag, it does not follow the standard" >&2
             # Fall through to generate version from git tags
-        elif [[ "${RELEASE_VERSION}" =~ (alpha|beta|rc) ]]; then
-            echo "Success, this is a pre-release (alpha/beta/rc)" >&2
+        elif [[ "${RELEASE_VERSION}" =~ (alpha|beta|rc|dev) ]]; then
+            echo "Success, this is a pre-release (alpha/beta/rc/dev)" >&2
             RELEASE_REPO="packages-dev"
             # Tag-based releases use the tag as-is, no build metadata added
         else
@@ -139,8 +140,16 @@ main() {
     if [[ -z "${RELEASE_VERSION}" ]]; then
         echo "Generating version from git tags following SemVer 2.0" >&2
         BASE_VERSION=$(get_bumped_version)
-        # Format: X.Y.Z-alpha.0+sha (alpha is earliest pre-release stage)
-        RELEASE_VERSION="${BASE_VERSION}-alpha.0+${COMMIT_SHA}"
+        # Include lowercase JIRA ticket in build metadata if branch matches (e.g. +emb476.abc1234)
+        DEV_BRANCH="${GITHUB_HEAD_REF:-${CURRENT_BRANCH}}"
+        JIRA_PROJECTS_REGEX="${JIRA_PROJECT_LIST// /|}"
+        if [[ "${DEV_BRANCH}" =~ (^|/)(${JIRA_PROJECTS_REGEX})[-_]([0-9]+) ]]; then
+            JIRA_META="${BASH_REMATCH[2],,}${BASH_REMATCH[3]}"
+            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${JIRA_META}.${COMMIT_SHA}"
+        else
+            # Format: X.Y.Z-alpha.0+sha (alpha is earliest pre-release stage)
+            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${COMMIT_SHA}"
+        fi
         echo "Generated version: ${RELEASE_VERSION}" >&2
     fi
 

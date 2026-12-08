@@ -2,9 +2,19 @@ on:
   workflow_call:
     inputs:
       RELEASE_REPO:
-        description: "The GAR repository to release the package"
+        description: "The GAR repository tier to release the package (packages-dev, nightly-builds, packages-released)"
         required: true
         type: string
+      TARGET_DISTRO:
+        description: "Target Debian distribution suite (e.g. bookworm, buster, bullseye)"
+        required: false
+        type: string
+        default: "bookworm"
+      SHADOW_PUBLISH_CLOUDSMITH:
+        description: "Dual-publish to Cloudsmith during the GAR migration shadow period (EMB-119)"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   Release_Package:
@@ -14,7 +24,9 @@ jobs:
       contents: 'read'
       id-token: 'write'
     env:
-      EMB_APT_REPO: ${{ inputs.RELEASE_REPO }}
+      EMB_APT_TIER: ${{ inputs.RELEASE_REPO }}
+      TARGET_DISTRO: ${{ inputs.TARGET_DISTRO }}
+      EMB_APT_REPO: ${{ inputs.RELEASE_REPO }}-${{ inputs.TARGET_DISTRO }}
       EMB_APT_SERVICE_ACCOUNT: ${{ vars.EMB_APT_SERVICE_ACCOUNT }}
       EMB_GCP_LOCATION: ${{ vars.EMB_GCP_LOCATION }}
       EMB_GCP_PROJECT: ${{ vars.EMB_GCP_PROJECT }}
@@ -40,15 +52,13 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          # Find all .deb files and store the first one for summary
-          DEB_FILE=$(find . -name "*.deb" -print -quit)
+          DEB_FILE=$(find . -maxdepth 2 -name "*.deb" -print -quit)
           if [[ -z "${DEB_FILE:-}" ]]; then
             echo "No .deb file found in ." >&2
             exit 1
           fi
           echo "deb_file=${DEB_FILE}" >> "$GITHUB_OUTPUT"
 
-          # Extract package name and version from filename: <name>_<version>-<rev>.deb or <name>_<version>.deb
           DEB_BASENAME=$(basename "$DEB_FILE")
           PKG_NAME=${DEB_BASENAME%%_*}
           PKG_VERSION_PART=${DEB_BASENAME#*_}
@@ -60,14 +70,41 @@ jobs:
         id: publish
         run: |
           set -euo pipefail
-          # Upload all .deb packages found in .
           for package in *.deb; do
             if [[ -f "$package" ]]; then
-              echo "Uploading ${package} to GAR..."
+              echo "Uploading ${package} to GAR (${EMB_GCP_PROJECT}/${EMB_GCP_LOCATION}/${EMB_APT_REPO})..."
               gcloud artifacts apt upload "$EMB_APT_REPO" \
                 --project="$EMB_GCP_PROJECT" \
                 --location="$EMB_GCP_LOCATION" \
                 --source="$package"
+            fi
+          done
+
+      - name: 'Checkout embedded-workflows for Cloudsmith shadow publish'
+        if: ${{ inputs.SHADOW_PUBLISH_CLOUDSMITH && secrets.CLOUDSMITH_API_KEY != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: Ultimaker/embedded-workflows
+          token: ${{ secrets.ULTIMAKER_CI_PAT }}
+          path: embedded-workflows
+
+      - name: 'Shadow Publish to Cloudsmith (transition period)'
+        if: ${{ inputs.SHADOW_PUBLISH_CLOUDSMITH && secrets.CLOUDSMITH_API_KEY != '' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          docker build embedded-workflows/Dockerfiles/ -f embedded-workflows/Dockerfiles/cloudsmith.Dockerfile -t cloudsmith-cli:latest
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          for package in *.deb; do
+            if [[ -f "$package" ]]; then
+              echo "########## Shadow-uploading ${package} to Cloudsmith (commit: ${SHORT_SHA}) ##########"
+              docker run -v "$(pwd):/build" cloudsmith-cli:latest \
+                cloudsmith push deb "ultimaker/${EMB_APT_TIER}/debian/${TARGET_DISTRO}" "/build/${package}" \
+                --tags "${SHORT_SHA}" \
+                -k "${{ secrets.CLOUDSMITH_API_KEY }}"
             fi
           done
 
@@ -82,65 +119,20 @@ jobs:
 
           echo "# Release summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Published .deb package to Google Artifact Registry (APT):" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published \`.deb\` package to Google Artifact Registry (APT):" >> "$GITHUB_STEP_SUMMARY"
           echo "- File: \`${DEB_FILE}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Package: \`${PKG_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Version: \`${PKG_VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Repository: \`${EMB_APT_REPO}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- GAR Repository: \`${EMB_APT_REPO}\` (Debian \`${TARGET_DISTRO}\`)" >> "$GITHUB_STEP_SUMMARY"
           echo "- Project: \`${EMB_GCP_PROJECT}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Location: \`${EMB_GCP_LOCATION}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Cloudsmith Shadow Publish: \`${{ inputs.SHADOW_PUBLISH_CLOUDSMITH }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "## Distribution Support" >> "$GITHUB_STEP_SUMMARY"
-          echo "This package supports multiple Debian distributions. The distribution is determined by the package metadata set during the build process. Supported distributions are:" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`buster\` (Debian 10)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`bookworm\` (Debian 12)" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "The GAR repository automatically organizes packages by distribution based on the metadata in the .deb file. See **Build Configuration** below for how to set distribution metadata." >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "## How to use" >> "$GITHUB_STEP_SUMMARY"
-          echo "You can install from the GAR APT repository using the following steps on Ubuntu/Debian:" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "1. Install the Artifact Registry APT transport helper:" >> "$GITHUB_STEP_SUMMARY"
+          echo "## How to install from GAR" >> "$GITHUB_STEP_SUMMARY"
           echo '```bash' >> "$GITHUB_STEP_SUMMARY"
-          echo "sudo apt-get update" >> "$GITHUB_STEP_SUMMARY"
-          echo "sudo apt-get install -y artifact-registry-apt-transport" >> "$GITHUB_STEP_SUMMARY"
+          echo "echo 'deb http://packages.cloud.google.com/apt apt-transport-artifact-registry-stable main' | sudo tee /etc/apt/sources.list.d/artifact-registry.list" >> "$GITHUB_STEP_SUMMARY"
+          echo "sudo apt-get update && sudo apt-get install -y apt-transport-artifact-registry" >> "$GITHUB_STEP_SUMMARY"
+          echo "gcloud auth application-default login" >> "$GITHUB_STEP_SUMMARY"
+          echo "echo 'deb ar+https://${EMB_GCP_LOCATION}-apt.pkg.dev/projects/${EMB_GCP_PROJECT} ${EMB_APT_REPO} main' | sudo tee /etc/apt/sources.list.d/${EMB_APT_REPO}.list" >> "$GITHUB_STEP_SUMMARY"
+          echo "sudo apt-get update && sudo apt-get install -y ${PKG_NAME}" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "2. Authenticate with gcloud and configure your project (if needed):" >> "$GITHUB_STEP_SUMMARY"
-          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
-          echo "gcloud auth login" >> "$GITHUB_STEP_SUMMARY"
-          echo "gcloud config set project ${EMB_GCP_PROJECT}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "3. Add the GAR APT repository (replace \`buster\` with your target distribution):" >> "$GITHUB_STEP_SUMMARY"
-          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
-          echo "echo 'deb [signed-by=/usr/share/keyrings/artifact-registry-keyring.gpg] https://${EMB_GCP_LOCATION}-apt.pkg.dev/${EMB_GCP_PROJECT}/${EMB_APT_REPO} buster main' | sudo tee /etc/apt/sources.list.d/${EMB_APT_REPO}.list" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "4. Update and install:" >> "$GITHUB_STEP_SUMMARY"
-          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
-          echo "sudo apt-get update" >> "$GITHUB_STEP_SUMMARY"
-          echo "sudo apt-get install -y ${PKG_NAME}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "5. Alternatively, install directly from the downloaded .deb file:" >> "$GITHUB_STEP_SUMMARY"
-          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
-          echo "sudo apt-get install -y ./${PKG_NAME}_${PKG_VERSION}.deb" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "## Build Configuration" >> "$GITHUB_STEP_SUMMARY"
-          echo "The distribution metadata for the Debian package is set during the build process. This ensures the package is automatically organized by distribution in the GAR repository." >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### Setting Distribution in CMake (CPack)" >> "$GITHUB_STEP_SUMMARY"
-          echo "If using CMake with CPack, set the distribution in your \`CMakeLists.txt\`:" >> "$GITHUB_STEP_SUMMARY"
-          echo '```cmake' >> "$GITHUB_STEP_SUMMARY"
-          echo 'set(CPACK_DEBIAN_PACKAGE_DISTRIBUTION "buster")  # or "bookworm"' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### Setting Distribution in Debian Control File" >> "$GITHUB_STEP_SUMMARY"
-          echo "Add the distribution to your \`debian/control\` file:" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "Distribution: buster" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "The package metadata is embedded in the .deb file and used by GAR to automatically organize packages by distribution, eliminating the need for manual distribution tagging during upload." >> "$GITHUB_STEP_SUMMARY"

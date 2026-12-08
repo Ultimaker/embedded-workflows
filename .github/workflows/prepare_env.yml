@@ -10,22 +10,23 @@ on:
         description: 'Branch to checkout embedded-workflows repo'
         type: string
         required: false
-        default: 'EMB-115_migrate_to_gar'  # TODO: Change to `main` once merged
+        default: 'main'
     outputs:
       RELEASE_VERSION:
         description: "The package version for this build"
         value: ${{ jobs.Prepare.outputs.RELEASE_VERSION }}
       RELEASE_REPO:
-        description: "The GAR repository to release the package"
+        description: "The GAR repository tier to release the package (packages-dev, nightly-builds, packages-released)"
         value: ${{ jobs.Prepare.outputs.RELEASE_REPO }}
 env:
   # All branches starting with any of the items in the list below will be
   # considered a master branch, e.g. "master/s-line" starts with "master"
   # from the list below and it is then a master branch.
   MASTER_BRANCH_LIST: "main master stable"
+  JIRA_PROJECT_LIST: "EMB CES SEM PPM"
   # Regex to capture full prerelease identifiers including numeric suffixes
-  # Examples: v1.2.3, v1.2.3-alpha, v1.2.3-beta.1, v1.2.3-rc.2
-  VERSION_REGEX: 'v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,9}(-(alpha|beta|rc)(\.?[0-9]+)?)?'
+  # Examples: v1.2.3, v1.2.3-alpha, v1.2.3-beta.1, v1.2.3-rc.2, v1.2.3-dev
+  VERSION_REGEX: 'v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,9}(-(alpha|beta|rc|dev)(\.?[0-9]+)?)?'
 
 jobs:
   Prepare:
@@ -56,27 +57,26 @@ jobs:
         id: vars
         run: |
           set -euo pipefail
-          
-          # Use dedicated script for version generation
-          # This script can be tested locally and reused across workflows
+
+          # Use dedicated script for SemVer 2.0 version generation
           VERSION_OUTPUT=$(./embedded-workflows/scripts/generate_semver_version.sh)
-          
+
           # Parse output and set GitHub outputs
           RELEASE_VERSION=$(echo "$VERSION_OUTPUT" | grep "^RELEASE_VERSION=" | cut -d= -f2)
           RELEASE_REPO=$(echo "$VERSION_OUTPUT" | grep "^RELEASE_REPO=" | cut -d= -f2)
-          
-          echo RELEASE_VERSION="${RELEASE_VERSION}" >> $GITHUB_OUTPUT
-          echo RELEASE_REPO="${RELEASE_REPO}" >> $GITHUB_OUTPUT
+
+          echo "RELEASE_VERSION=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_REPO=${RELEASE_REPO}" >> "$GITHUB_OUTPUT"
 
       - name: Generate Summary
         run: |
           set -euo pipefail
-          
+
           echo "# Environment Preparation Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "## Release Information" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Version**: \`${{ steps.vars.outputs.RELEASE_VERSION }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Repository**: \`${{ steps.vars.outputs.RELEASE_REPO }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Repository Tier**: \`${{ steps.vars.outputs.RELEASE_REPO }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Trigger**: \`${GITHUB_EVENT_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Ref Type**: \`${GITHUB_REF_TYPE}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Ref Name**: \`${GITHUB_REF_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
