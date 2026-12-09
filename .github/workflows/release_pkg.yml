@@ -66,15 +66,40 @@ jobs:
 
       - name: 'Publish to GAR'
         id: publish
+        env:
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_REPO: ${{ github.repository }}
+          GIT_REF: ${{ github.head_ref || github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
+          SAFE_REF="${GIT_REF//,/_}"
           for package in *.deb; do
             if [[ -f "$package" ]]; then
+              PKG_NAME=$(dpkg-deb -f "$package" Package)
+              PKG_VERSION=$(dpkg-deb -f "$package" Version)
+              PKG_MD5=$(md5sum "$package" | awk '{print $1}')
               echo "Uploading ${package} to GAR (${EMB_GCP_PROJECT}/${EMB_GCP_LOCATION}/${EMB_APT_REPO})..."
               gcloud artifacts apt upload "$EMB_APT_REPO" \
                 --project="$EMB_GCP_PROJECT" \
                 --location="$EMB_GCP_LOCATION" \
                 --source="$package"
+
+              OWNER="projects/${EMB_GCP_PROJECT}/locations/${EMB_GCP_LOCATION}/repositories/${EMB_APT_REPO}/packages/${PKG_NAME}/versions/${PKG_VERSION}"
+              GAR_FILE=$(gcloud artifacts files list \
+                --project="$EMB_GCP_PROJECT" \
+                --location="$EMB_GCP_LOCATION" \
+                --repository="$EMB_APT_REPO" \
+                --filter="owner=\"${OWNER}\"" \
+                --format="value(name.basename())" | grep -F "_${PKG_MD5}.deb" | head -n 1 || true)
+              if [[ -n "${GAR_FILE}" ]]; then
+                echo "Annotating ${GAR_FILE} with git_commit=${COMMIT_SHA}..."
+                gcloud artifacts files update "${GAR_FILE}" \
+                  --project="$EMB_GCP_PROJECT" \
+                  --location="$EMB_GCP_LOCATION" \
+                  --repository="$EMB_APT_REPO" \
+                  --annotations="git_commit=${COMMIT_SHA},git_repo=${GIT_REPO},git_ref=${SAFE_REF},github_run_id=${GITHUB_RUN_ID}"
+              fi
             fi
           done
 
