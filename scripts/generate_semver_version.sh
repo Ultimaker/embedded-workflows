@@ -35,9 +35,10 @@ get_bumped_version() {
     LATEST_TAG=$(git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*" 2>/dev/null || echo "v0.0.0")
     echo "Latest reachable tag: ${LATEST_TAG}" >&2
 
-    # Parse the version (remove 'v' prefix and any suffix)
+    # Parse the version (remove 'v' prefix and any prerelease/build suffix)
     VERSION_ONLY="${LATEST_TAG#v}"
-    VERSION_ONLY="${VERSION_ONLY%%-*}"  # Remove anything after first dash
+    VERSION_ONLY="${VERSION_ONLY%%+*}"  # Remove build metadata first
+    VERSION_ONLY="${VERSION_ONLY%%-*}"  # Remove prerelease suffix
 
     # Split into major.minor.patch
     IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION_ONLY"
@@ -103,10 +104,9 @@ main() {
         # Get base version and prepare alpha nightly build following SemVer 2.0
         BASE_VERSION=$(get_bumped_version)
 
-        # Prepare the branch name suffix following Debian and SemVer rules
-        # - Only lowercase letters, numbers, '.', '+' and '-'
+        # Prepare the branch name suffix following Debian and SemVer build-metadata rules (no '+')
         BRANCH_SUFFIX="${GITHUB_REF_NAME@L}"
-        BRANCH_SUFFIX=${BRANCH_SUFFIX//[^0-9a-z+.-]/-}
+        BRANCH_SUFFIX=${BRANCH_SUFFIX//[^0-9a-z.-]/-}
 
         # SemVer 2.0 format: major.minor.patch-prerelease.0+build_metadata
         # Nightly alpha format: X.Y.Z-alpha.0+YYYYMMDD.branch.sha
@@ -140,15 +140,16 @@ main() {
     if [[ -z "${RELEASE_VERSION}" ]]; then
         echo "Generating version from git tags following SemVer 2.0" >&2
         BASE_VERSION=$(get_bumped_version)
-        # Include lowercase JIRA ticket in build metadata if branch matches (e.g. +emb476.abc1234)
+        # Include lowercase JIRA ticket and UTC timestamp in build metadata for monotonic APT ordering
+        BUILD_TS=$(date -u +%Y%m%d%H%M%S)
         DEV_BRANCH="${GITHUB_HEAD_REF:-${CURRENT_BRANCH}}"
         JIRA_PROJECTS_REGEX="${JIRA_PROJECT_LIST// /|}"
         if [[ "${DEV_BRANCH}" =~ (^|/)(${JIRA_PROJECTS_REGEX})[-_]([0-9]+) ]]; then
             JIRA_META="${BASH_REMATCH[2],,}${BASH_REMATCH[3]}"
-            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${JIRA_META}.${COMMIT_SHA}"
+            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${JIRA_META}.${BUILD_TS}.${COMMIT_SHA}"
         else
-            # Format: X.Y.Z-alpha.0+sha (alpha is earliest pre-release stage)
-            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${COMMIT_SHA}"
+            # Format: X.Y.Z-alpha.0+YYYYMMDDHHMMSS.sha
+            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${BUILD_TS}.${COMMIT_SHA}"
         fi
         echo "Generated version: ${RELEASE_VERSION}" >&2
     fi
