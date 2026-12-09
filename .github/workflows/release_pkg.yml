@@ -78,28 +78,19 @@ jobs:
             if [[ -f "$package" ]]; then
               PKG_NAME=$(dpkg-deb -f "$package" Package)
               PKG_VERSION=$(dpkg-deb -f "$package" Version)
-              PKG_MD5=$(md5sum "$package" | awk '{print $1}')
               echo "Uploading ${package} to GAR (${EMB_GCP_PROJECT}/${EMB_GCP_LOCATION}/${EMB_APT_REPO})..."
               gcloud artifacts apt upload "$EMB_APT_REPO" \
                 --project="$EMB_GCP_PROJECT" \
                 --location="$EMB_GCP_LOCATION" \
                 --source="$package"
 
-              OWNER="projects/${EMB_GCP_PROJECT}/locations/${EMB_GCP_LOCATION}/repositories/${EMB_APT_REPO}/packages/${PKG_NAME}/versions/${PKG_VERSION}"
-              GAR_FILE=$(gcloud artifacts files list \
+              echo "Annotating ${PKG_NAME}@${PKG_VERSION} with git_commit=${COMMIT_SHA}..."
+              gcloud artifacts versions update "${PKG_VERSION}" \
                 --project="$EMB_GCP_PROJECT" \
                 --location="$EMB_GCP_LOCATION" \
                 --repository="$EMB_APT_REPO" \
-                --filter="owner=\"${OWNER}\"" \
-                --format="value(name.basename())" | grep -F "_${PKG_MD5}.deb" | head -n 1 || true)
-              if [[ -n "${GAR_FILE}" ]]; then
-                echo "Annotating ${GAR_FILE} with git_commit=${COMMIT_SHA}..."
-                gcloud artifacts files update "${GAR_FILE}" \
-                  --project="$EMB_GCP_PROJECT" \
-                  --location="$EMB_GCP_LOCATION" \
-                  --repository="$EMB_APT_REPO" \
-                  --annotations="git_commit=${COMMIT_SHA},git_repo=${GIT_REPO},git_ref=${SAFE_REF},github_run_id=${GITHUB_RUN_ID}"
-              fi
+                --package="${PKG_NAME}" \
+                --annotations="git_commit=${COMMIT_SHA},git_repo=${GIT_REPO},git_ref=${SAFE_REF},github_run_id=${GITHUB_RUN_ID}"
             fi
           done
 
