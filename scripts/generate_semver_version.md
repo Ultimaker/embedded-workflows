@@ -232,11 +232,11 @@ The `RELEASE_REPO` output determines which Google Artifact Registry repository t
 - **`nightly-builds`**: Automated builds from master branch merges
 - **`packages-released`**: Official stable releases (no prerelease suffix)
 
-Combined with `EMB_APT_REPO` organization variable, the full repository name becomes:
+Combined with `TARGET_DISTRO` (e.g. `bookworm`, `buster`, `bullseye`), the full GAR repository name becomes:
 ```
-${EMB_APT_REPO}-${RELEASE_REPO}
+${RELEASE_REPO}-${TARGET_DISTRO}
 ```
-Example: `um-embedded-apt-packages-dev`, `um-embedded-apt-packages-released`
+Example: `packages-dev-bookworm`, `nightly-builds-bookworm`, `packages-released-buster`
 
 ### `test_generate_semver_version.sh`
 
