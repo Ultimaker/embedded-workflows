@@ -1,55 +1,109 @@
 #!/bin/bash
-# Generate SemVer 2.0 compliant version based on git history and context
-# Usage: generate_semver_version.sh [options]
+# Generate package versions for UltiMaker firmware CI/CD builds
+# Usage: generate_semver_version.sh
 #
-# This script generates semantic versions following SemVer 2.0:
-# Format: major.minor.patch-prerelease.0+build_metadata
-#
-# Prerelease progression: alpha → beta → rc → release
+# Versioning strategy:
+# - Nightly branch merges (main/master/stable*):
+#     CalVer + UTC timestamp + run/attempt + SHA:
+#     YYYY.MM.DD.HHMMSS[.<run_number>.<run_attempt>]+<sha>-merge-<branch_suffix>
+#     Preserves jedi-cookbook *-merge-<branch> wildcards, multi-branch isolation,
+#     on-printer commit traceability, immutable GAR collision safety, and strict
+#     monotonic ordering in Debian APT (GAR) and Cloudsmith.
+# - Official & prerelease git tags (vX.Y.Z, vX.Y.Z-alpha.N, vX.Y.Z-beta.N, vX.Y.Z-rc.N, vX.Y.Z-dev):
+#     Exact tag version (without leading 'v').
+# - Pull requests, feature/Jira branches, and invalid tag fallbacks:
+#     SemVer 2.0: X.Y.Z-alpha.YYYYMMDDHHMMSS+[jira.]sha
+#     Base version X.Y.Z is bumped from the highest reachable canonical release tag
+#     (ignoring *-dev and historical Jira/CalVer tags with major > 99 or minor > 999).
+#     Placing UTC timestamp in -alpha.<ts> guarantees monotonic ordering across
+#     same-day builds in both SemVer 2.0 and dpkg --compare-versions.
 #
 # Environment variables:
 #   GITHUB_EVENT_NAME     - Type of GitHub event (push, pull_request, etc.)
 #   GITHUB_REF_TYPE       - Type of ref (tag, branch)
 #   GITHUB_REF_NAME       - Name of the ref (tag name or branch name)
 #   GITHUB_REF            - Full ref (refs/heads/main, refs/tags/v1.0.0)
+#   GITHUB_HEAD_REF       - Source branch name on pull_request events
 #   GITHUB_EVENT_BASE_REF - Base ref for pull requests
 #   MASTER_BRANCH_LIST    - Space-separated list of master branch prefixes
+#   JIRA_PROJECT_LIST     - Space-separated list of Jira project keys
+#   MAX_RELEASE_MAJOR     - Max major version for base release tag auto-detection (default: 99)
+#   MAX_RELEASE_MINOR     - Max minor version for base release tag auto-detection (default: 999)
+#   BUILD_UTC_EPOCH       - Optional Unix epoch override for deterministic testing
 #
 # Outputs (printed to stdout in key=value format):
-#   RELEASE_VERSION=X.Y.Z-pre.0+metadata
-#   RELEASE_REPO=repository-name
+#   RELEASE_VERSION=<version>
+#   RELEASE_REPO=<nightly-builds|packages-dev|packages-released>
 
 set -euo pipefail
 
 # Default values
 MASTER_BRANCH_LIST="${MASTER_BRANCH_LIST:-main master stable}"
 JIRA_PROJECT_LIST="${JIRA_PROJECT_LIST:-EMB CES SEM PPM}"
-# Regex to match an entire SemVer tag (anchored so unknown prereleases like v1.2.3-preview.1 never match as v1.2.3)
+MAX_RELEASE_MAJOR="${MAX_RELEASE_MAJOR:-99}"
+MAX_RELEASE_MINOR="${MAX_RELEASE_MINOR:-999}"
+
+# Regex to match an explicit SemVer tag push (anchored so unknown prereleases like v1.2.3-preview.1 never match as v1.2.3)
 # Examples: v1.2.3, v1.2.3-alpha, v1.2.3-beta.1, v1.2.3-rc.2, v1.2.3-dev
 VERSION_REGEX='^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,9}(-(alpha|beta|rc|dev)(\.?[0-9]+)?)?$'
 
-# Function to get latest version from git tags and bump patch
+# Regex for canonical release/prerelease git tags eligible as auto-detected SemVer base versions.
+# Matches vX.Y.Z, vX.Y.Z-N (Debian revision releases like v17.0.0-4), and vX.Y.Z-(alpha|beta|rc)[.N][+meta].
+# Excludes *-dev tags so historical Jira-ticket dev tags (e.g. v605.0.1-dev) never pollute base versions.
+BASE_TAG_REGEX='^v([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9]+|(alpha|beta|rc)(\.[0-9]+)?))?(\+[0-9A-Za-z.-]+)?$'
+
+# Format UTC timestamp using optional BUILD_UTC_EPOCH override for deterministic testing
+format_utc_date() {
+    local fmt="${1}"
+    if [[ -n "${BUILD_UTC_EPOCH:-}" ]]; then
+        date -u -d "@${BUILD_UTC_EPOCH}" "+${fmt}"
+    else
+        date -u "+${fmt}"
+    fi
+}
+
+# Find the highest canonical release tag reachable from HEAD and bump its patch version.
 # Returns version in format: major.minor.patch
 get_bumped_version() {
-    # Find the latest semver tag reachable from current branch
-    LATEST_TAG=$(git describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*" 2>/dev/null || echo "v0.0.0")
-    echo "Latest reachable tag: ${LATEST_TAG}" >&2
+    local best_major=0
+    local best_minor=0
+    local best_patch=0
+    local best_tag=""
+    local tag major minor patch
 
-    # Parse the version (remove 'v' prefix and any prerelease/build suffix)
-    VERSION_ONLY="${LATEST_TAG#v}"
-    VERSION_ONLY="${VERSION_ONLY%%+*}"  # Remove build metadata first
-    VERSION_ONLY="${VERSION_ONLY%%-*}"  # Remove prerelease suffix
+    while IFS= read -r tag; do
+        [[ -z "${tag}" ]] && continue
+        if [[ "${tag}" =~ ${BASE_TAG_REGEX} ]]; then
+            major=$((10#${BASH_REMATCH[1]}))
+            minor=$((10#${BASH_REMATCH[2]}))
+            patch=$((10#${BASH_REMATCH[3]}))
 
-    # Split into major.minor.patch
-    IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION_ONLY"
-    MAJOR=${MAJOR:-0}
-    MINOR=${MINOR:-0}
-    PATCH=${PATCH:-0}
+            # Exclude historical Jira-ticket / CalVer tags (e.g. v3466.0.1, v2026.05.13, v12.3390.1)
+            if (( major > MAX_RELEASE_MAJOR || minor > MAX_RELEASE_MINOR )); then
+                continue
+            fi
+
+            if [[ -z "${best_tag}" ]] || \
+               (( major > best_major )) || \
+               (( major == best_major && minor > best_minor )) || \
+               (( major == best_major && minor == best_minor && patch > best_patch )); then
+                best_major="${major}"
+                best_minor="${minor}"
+                best_patch="${patch}"
+                best_tag="${tag}"
+            fi
+        fi
+    done < <(git tag --merged HEAD 2>/dev/null || true)
+
+    if [[ -z "${best_tag}" ]]; then
+        best_tag="v0.0.0"
+    fi
+    echo "Latest reachable release tag: ${best_tag}" >&2
 
     # Bump patch version
-    PATCH=$((PATCH + 1))
+    best_patch=$((best_patch + 1))
 
-    echo "${MAJOR}.${MINOR}.${PATCH}"
+    echo "${best_major}.${best_minor}.${best_patch}"
 }
 
 # Main logic
@@ -71,12 +125,11 @@ main() {
         CURRENT_BRANCH_REF="${GITHUB_EVENT_BASE_REF:-refs/heads/main}"
     fi
 
-    # Check if this is a commit/tag in the master branch
+    # Check if this is a commit/tag in a master branch (e.g. main, master, master/s-line, master_d-line, stable)
     IS_MASTER_BRANCH="no"
     CURRENT_BRANCH="${CURRENT_BRANCH_REF##refs/heads/}"
-    for master_branch in $MASTER_BRANCH_LIST; do
-        # Try to remove "master_branch" from "CURRENT_BRANCH" and check if it changes
-        if [[ "${CURRENT_BRANCH##${master_branch}}" != "${CURRENT_BRANCH}" ]]; then
+    for master_branch in ${MASTER_BRANCH_LIST}; do
+        if [[ "${CURRENT_BRANCH}" == "${master_branch}"* ]]; then
             IS_MASTER_BRANCH="yes"
             break
         fi
@@ -99,27 +152,36 @@ main() {
     RELEASE_REPO="packages-dev"  # Default to packages-dev, always release at minimum here
 
     if [[ "${TRIGGER}" == "branch" && "${IS_MASTER_BRANCH}" == "yes" ]]; then
-        echo "This is a merge to master, lets make the Alpha nightly build" >&2
+        echo "This is a merge to master, generating CalVer nightly build version" >&2
 
-        # Get base version and prepare alpha nightly build following SemVer 2.0
-        BASE_VERSION=$(get_bumped_version)
+        # Sanitize branch name following Debian package version rules and jedi-cookbook *-merge-<branch> conventions:
+        # lowercase letters, numbers, '.', '+', and '-'; convert '/' and '_' to '-'
+        RAW_BRANCH="${GITHUB_REF_NAME:-${CURRENT_BRANCH}}"
+        BRANCH_SUFFIX="${RAW_BRANCH,,}"
+        BRANCH_SUFFIX="${BRANCH_SUFFIX//[^0-9a-z+.-]/-}"
 
-        # Prepare the branch name suffix following Debian and SemVer build-metadata rules (no '+')
-        BRANCH_SUFFIX="${GITHUB_REF_NAME@L}"
-        BRANCH_SUFFIX=${BRANCH_SUFFIX//[^0-9a-z.-]/-}
-
-        # SemVer 2.0 format: major.minor.patch-prerelease.0+build_metadata
-        # Nightly alpha format: X.Y.Z-alpha.0+YYYYMMDD.branch.sha
-        BUILD_DATE=$(date +%Y%m%d)
+        # CalVer + UTC timestamp + CI run/attempt + commit SHA before -merge-<branch>:
+        # GHA:   YYYY.MM.DD.HHMMSS.<run_number>.<run_attempt>+<sha>-merge-<branch>
+        # Local: YYYY.MM.DD.HHMMSS+<sha>-merge-<branch>
+        BUILD_TS_NIGHTLY=$(format_utc_date "%Y.%m.%d.%H%M%S")
+        if [[ "${GITHUB_RUN_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+            RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
+            if [[ ! "${RUN_ATTEMPT}" =~ ^[0-9]+$ ]]; then
+                RUN_ATTEMPT="1"
+            fi
+            NIGHTLY_DISCRIMINATOR=".${GITHUB_RUN_NUMBER}.${RUN_ATTEMPT}+${COMMIT_SHA}"
+        else
+            NIGHTLY_DISCRIMINATOR="+${COMMIT_SHA}"
+        fi
         RELEASE_REPO="nightly-builds"
-        RELEASE_VERSION="${BASE_VERSION}-alpha.0+${BUILD_DATE}.${BRANCH_SUFFIX}.${COMMIT_SHA}"
+        RELEASE_VERSION="${BUILD_TS_NIGHTLY}${NIGHTLY_DISCRIMINATOR}-merge-${BRANCH_SUFFIX}"
 
-        echo "Alpha nightly build version: '${RELEASE_VERSION}'" >&2
+        echo "Nightly build version: '${RELEASE_VERSION}'" >&2
 
     elif [[ "${TRIGGER}" == "tag" ]]; then
-        echo "This is a tag push, lets parse the tag >${GITHUB_REF_NAME}< and check if we should release" >&2
-        VERSION=$(echo "${GITHUB_REF_NAME}" | grep -o -E -e "${VERSION_REGEX}") || true   # Return true if grep finds nothing
-        RELEASE_VERSION="${VERSION#v}"  # Remove the initial "v" leaving only the numbers and optional "-alpha", "-beta", "-rc"
+        echo "This is a tag push, lets parse the tag >${GITHUB_REF_NAME:-}< and check if we should release" >&2
+        VERSION=$(echo "${GITHUB_REF_NAME:-}" | grep -o -E -e "${VERSION_REGEX}") || true
+        RELEASE_VERSION="${VERSION#v}"
 
         if [[ -z "${RELEASE_VERSION}" ]]; then
             echo "Failed to parse the tag, it does not follow the standard" >&2
@@ -127,29 +189,31 @@ main() {
         elif [[ "${RELEASE_VERSION}" =~ (alpha|beta|rc|dev) ]]; then
             echo "Success, this is a pre-release (alpha/beta/rc/dev)" >&2
             RELEASE_REPO="packages-dev"
-            # Tag-based releases use the tag as-is, no build metadata added
         else
             echo "Success, this is an official release" >&2
             RELEASE_REPO="packages-released"
-            # Tag-based releases use the tag as-is, no build metadata added
         fi
     fi
 
-    # If no valid version yet, generate one from git history
-    # SemVer 2.0 format: major.minor.patch-pre.0+build_metadata
+    # If no valid version yet, generate SemVer 2.0 version from canonical release tags:
+    # Format: major.minor.patch-alpha.YYYYMMDDHHMMSS+[jira.]sha
     if [[ -z "${RELEASE_VERSION}" ]]; then
         echo "Generating version from git tags following SemVer 2.0" >&2
         BASE_VERSION=$(get_bumped_version)
-        # Include lowercase JIRA ticket and UTC timestamp in build metadata for monotonic APT ordering
-        BUILD_TS=$(date -u +%Y%m%d%H%M%S)
-        DEV_BRANCH="${GITHUB_HEAD_REF:-${CURRENT_BRANCH}}"
+        BUILD_TS=$(format_utc_date "%Y%m%d%H%M%S")
+        if [[ "${TRIGGER}" == "pull_request" && -n "${GITHUB_HEAD_REF:-}" ]]; then
+            DEV_BRANCH="${GITHUB_HEAD_REF}"
+        elif [[ "${TRIGGER}" == "branch" ]]; then
+            DEV_BRANCH="${CURRENT_BRANCH}"
+        else
+            DEV_BRANCH=""
+        fi
         JIRA_PROJECTS_REGEX="${JIRA_PROJECT_LIST// /|}"
         if [[ "${DEV_BRANCH}" =~ (^|/)(${JIRA_PROJECTS_REGEX})[-_]([0-9]+) ]]; then
             JIRA_META="${BASH_REMATCH[2],,}${BASH_REMATCH[3]}"
-            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${JIRA_META}.${BUILD_TS}.${COMMIT_SHA}"
+            RELEASE_VERSION="${BASE_VERSION}-alpha.${BUILD_TS}+${JIRA_META}.${COMMIT_SHA}"
         else
-            # Format: X.Y.Z-alpha.0+YYYYMMDDHHMMSS.sha
-            RELEASE_VERSION="${BASE_VERSION}-alpha.0+${BUILD_TS}.${COMMIT_SHA}"
+            RELEASE_VERSION="${BASE_VERSION}-alpha.${BUILD_TS}+${COMMIT_SHA}"
         fi
         echo "Generated version: ${RELEASE_VERSION}" >&2
     fi
