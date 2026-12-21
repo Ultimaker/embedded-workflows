@@ -1,5 +1,11 @@
 on:
   workflow_call:
+    inputs:
+      CHECKOUT_SUBMODULES:
+        description: 'If false, skip submodules. Only use this when no checked script is in a submodule'
+        type: boolean
+        required: false
+        default: true
 
 jobs:
   Shellcheck:
@@ -10,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.ULTIMAKER_CI_PAT }}  # TODO: Replace with GITHUB_TOKEN - See https://ultimaker.atlassian.net/browse/EMB-120
-          submodules: recursive
+          submodules: ${{ inputs.CHECKOUT_SUBMODULES && 'recursive' || 'false' }}
           fetch-depth: 0
 
       - name: Shell Check
